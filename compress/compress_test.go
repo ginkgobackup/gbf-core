@@ -6,6 +6,7 @@ package compress
 import (
 	"bytes"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -298,5 +299,58 @@ func TestZstdCompressorCloseReleasesPooledCodecs(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// TestZstdCompressorLargePayloadDoesNotRetainPooledMemory guards against
+// klauspost/zstd's EncodeAll growing an encoder history buffer to the full
+// input length (ensureHist(len(src))) and never shrinking it: a pooled encoder
+// that once compressed a large manifest would pin that much memory for the
+// lifetime of the process. Inputs above pooledEncoderMaxInput must therefore
+// be compressed with a throwaway encoder that is closed afterwards.
+func TestZstdCompressorLargePayloadDoesNotRetainPooledMemory(t *testing.T) {
+	c := NewZstdCompressor(1)
+	defer func() { _ = c.Close() }()
+
+	unit := []byte("large-manifest-payload-0123456789abcdef\n")
+	payload := bytes.Repeat(unit, (pooledEncoderMaxInput*2)/len(unit)+1)
+	if len(payload) <= pooledEncoderMaxInput {
+		t.Fatalf("test payload %d must exceed pooledEncoderMaxInput %d", len(payload), pooledEncoderMaxInput)
+	}
+
+	// Warm up the pool so GC/pool noise is out of the measurement.
+	if _, err := c.Compress([]byte("warmup")); err != nil {
+		t.Fatalf("warmup Compress: %v", err)
+	}
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	for i := 0; i < 4; i++ {
+		compressed, err := c.Compress(payload)
+		if err != nil {
+			t.Fatalf("Compress #%d: %v", i, err)
+		}
+		decompressed, err := c.Decompress(compressed)
+		if err != nil {
+			t.Fatalf("Decompress #%d: %v", i, err)
+		}
+		if !bytes.Equal(decompressed, payload) {
+			t.Fatalf("roundtrip mismatch on large payload #%d", i)
+		}
+		decompressed = nil
+	}
+
+	// Old behavior: four pooled encoders would each grow their history buffer
+	// to the full payload size and keep it forever (>> 16 MiB retained).
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	const maxRetained = 16 << 20
+	if after.HeapAlloc > before.HeapAlloc && after.HeapAlloc-before.HeapAlloc > maxRetained {
+		t.Fatalf("large payloads retained %d MiB of pooled encoder memory (want <= %d MiB)",
+			(after.HeapAlloc-before.HeapAlloc)>>20, maxRetained>>20)
 	}
 }

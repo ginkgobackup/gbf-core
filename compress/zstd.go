@@ -74,9 +74,9 @@ type ZstdCompressor struct {
 }
 
 // Close releases the pooled encoders and decoders. Each instance owns up to
-// 2*GOMAXPROCS objects that keep background goroutines and large buffers alive
-// until explicitly closed, so every pipeline must close the compressor it
-// created. Safe to call more than once; must not race with Compress/Decompress.
+// 2*zstdPoolSize objects that keep large buffers (and encoder/decoder state)
+// alive until explicitly closed, so every pipeline must close the compressor
+// it created. Safe to call more than once; must not race with Compress/Decompress.
 func (c *ZstdCompressor) Close() error {
 	c.closeOnce.Do(func() {
 		if c.encs != nil {
@@ -99,6 +99,51 @@ func (c *ZstdCompressor) Close() error {
 	return c.closeErr
 }
 
+// zstdPoolSize 是每个 ZstdCompressor 池内预建编码器/解码器的个数。
+// 池大小直接决定常驻内存：每个编码器都会懒分配一块历史缓冲（基础量级
+// ~8 MiB，见 pooledEncoderMaxInput），池子过大就是纯浪费。
+func zstdPoolSize() int {
+	n := runtime.NumCPU()
+	if n < 2 {
+		n = 2
+	}
+	if n > 4 {
+		n = 4
+	}
+	return n
+}
+
+// newZstdEncoder 创建一个池用的 zstd 编码器。关键选项：
+//   - WithEncoderConcurrency(1)：zstd.Encoder 默认按 GOMAXPROCS 建内层编码器
+//     通道，而每次 EncodeAll 只取其中一个；在 ZstdCompressor 已做池化的前提
+//     下，默认值只会让每个池内编码器暗藏 GOMAXPROCS 份历史缓冲（16 核 × 8 池
+//     × 16 MiB ≈ 2 GiB 量级），必须压到 1。
+//   - WithLowerEncoderMem(true)：历史缓冲从 2×window 降到 window+块大小。
+func newZstdEncoder(level int) (*zstd.Encoder, error) {
+	return zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)),
+		zstd.WithEncoderCRC(true),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithLowerEncoderMem(true),
+	)
+}
+
+// newZstdDecoder 创建一个池用的 zstd 解码器。WithDecoderConcurrency(1) 同理：
+// 默认值最多 4 份内层 blockDec 各自持有窗口缓冲，而 DecodeAll 每次只用一份。
+func newZstdDecoder(maxOutput int64) (*zstd.Decoder, error) {
+	return zstd.NewReader(nil,
+		zstd.WithDecoderMaxMemory(uint64(maxOutput)),
+		zstd.WithDecoderConcurrency(1),
+	)
+}
+
+// pooledEncoderMaxInput 是交给池内编码器压缩的最大输入字节数。
+// klauspost/zstd 的 EncodeAll 对单段输入会按整段输入长度扩张历史缓冲
+// （fastBase.ensureHist(len(src))），而且永不收缩：只要池里某个编码器压过
+// 一次 40 MiB 的 manifest，它就会永久占住 40 MiB。超过该阈值的载荷改走
+// 一次性编码器、用完即 Close，池内编码器的缓冲永远停留在基础量级。
+const pooledEncoderMaxInput = 8 << 20
+
 func NewZstdCompressor(level int) *ZstdCompressor {
 	return NewZstdCompressorWithLimit(level, MaxDecompressedSize, ErrDecompressedTooLarge)
 }
@@ -120,17 +165,11 @@ func NewZstdCompressorWithLimit(level int, maxOutput int64, tooLargeErr error) *
 	if tooLargeErr == nil {
 		tooLargeErr = ErrDecompressedTooLarge
 	}
-	n := runtime.NumCPU()
-	if n < 2 {
-		n = 2
-	}
-	if n > 8 {
-		n = 8
-	}
+	n := zstdPoolSize()
 	encs := make(chan *zstd.Encoder, n)
 	decs := make(chan *zstd.Decoder, n)
 	for i := 0; i < n; i++ {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)), zstd.WithEncoderCRC(true))
+		enc, err := newZstdEncoder(level)
 		if err != nil {
 			panic(fmt.Sprintf("compress: create zstd encoder: %v", err))
 		}
@@ -138,7 +177,7 @@ func NewZstdCompressorWithLimit(level int, maxOutput int64, tooLargeErr error) *
 		// allowed to allocate during decoding, blocking compression bombs.
 		// For manifest compressors the cap is raised to maxOutput so large
 		// sources (hundreds of thousands of files) can still be loaded.
-		dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(uint64(maxOutput)))
+		dec, err := newZstdDecoder(maxOutput)
 		if err != nil {
 			panic(fmt.Sprintf("compress: create zstd decoder: %v", err))
 		}
@@ -151,12 +190,21 @@ func NewZstdCompressorWithLimit(level int, maxOutput int64, tooLargeErr error) *
 func (c *ZstdCompressor) Type() CompressorType { return CompressZstd }
 
 func (c *ZstdCompressor) Compress(data []byte) ([]byte, error) {
-	enc := <-c.encs
-	defer func() { c.encs <- enc }()
 	outCap := len(data)
 	if outCap > 65536 {
 		outCap = len(data) / 2
 	}
+	// 大载荷不进池：池内编码器的历史缓冲一旦被撑大就永不释放。
+	if len(data) > pooledEncoderMaxInput {
+		enc, err := newZstdEncoder(c.level)
+		if err != nil {
+			return nil, fmt.Errorf("compress: create zstd encoder: %w", err)
+		}
+		defer func() { _ = enc.Close() }()
+		return enc.EncodeAll(data, make([]byte, 0, outCap)), nil
+	}
+	enc := <-c.encs
+	defer func() { c.encs <- enc }()
 	compressed := enc.EncodeAll(data, make([]byte, 0, outCap))
 	return compressed, nil
 }
