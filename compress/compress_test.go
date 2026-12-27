@@ -338,7 +338,6 @@ func TestZstdCompressorLargePayloadDoesNotRetainPooledMemory(t *testing.T) {
 		if !bytes.Equal(decompressed, payload) {
 			t.Fatalf("roundtrip mismatch on large payload #%d", i)
 		}
-		decompressed = nil
 	}
 
 	// Old behavior: four pooled encoders would each grow their history buffer
