@@ -1213,46 +1213,137 @@ func moveOrDeleteOneManifest(srcPath, dstDir string, trash bool) error {
 	return os.Remove(srcPath)
 }
 
+// manifestFilenameBase trims the known manifest extension.
+func manifestFilenameBase(name string) (string, bool) {
+	switch {
+	case strings.HasSuffix(name, ".json.zst"):
+		return strings.TrimSuffix(name, ".json.zst"), true
+	case strings.HasSuffix(name, ".json"):
+		return strings.TrimSuffix(name, ".json"), true
+	default:
+		return "", false
+	}
+}
+
+// manifestFilenameUnixSec extracts the unix-second timestamp prefix from
+// "{unixSec}_{deviceID}[_{6hex}].json[.zst]".
+func manifestFilenameUnixSec(name string) (int64, bool) {
+	base, ok := manifestFilenameBase(name)
+	if !ok {
+		return 0, false
+	}
+	idx := strings.IndexByte(base, '_')
+	if idx <= 0 {
+		return 0, false
+	}
+	sec, err := strconv.ParseInt(base[:idx], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return sec, true
+}
+
+func isLowerHexSuffix(s string) bool {
+	if len(s) != 6 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// manifestFilenameMatches reports whether name is "{prefix}.json[.zst]" or a
+// same-second conflict name "{prefix}_{6hex}.json[.zst]".
+func manifestFilenameMatches(name, prefix string) bool {
+	base, ok := manifestFilenameBase(name)
+	if !ok {
+		return false
+	}
+	if base == prefix {
+		return true
+	}
+	if !strings.HasPrefix(base, prefix+"_") {
+		return false
+	}
+	return isLowerHexSuffix(base[len(prefix)+1:])
+}
+
 // deleteOrTrashManifest finds the manifest matching timestamp+deviceID and
 // either deletes it (together with its checksum sidecar) or moves it to the
-// source's trash directory. The two operations share every step except the
-// final remove vs rename.
+// source's trash directory. The manifest is located by its filename
+// ("{unixSec}_{deviceID}[_{6hex}].json[.zst]") instead of loading every
+// manifest in the directory — retention deletes snapshots one at a time and
+// loading all manifests for each deletion spiked memory to gigabytes.
 func deleteOrTrashManifest(metaDir string, cloudID string, timestamp, deviceID string, trash bool) error {
+	ts, err := time.Parse(time.RFC3339, timestamp)
+	if err != nil {
+		return fmt.Errorf("manifest not found: %s/%s (invalid timestamp: %v)", timestamp, deviceID, err)
+	}
 	srcDir := ManifestDir(metaDir, cloudID)
 	entries, err := readManifestFiles(srcDir)
 	if err != nil {
 		return fmt.Errorf("readdir: %w", err)
 	}
+	prefix := fmt.Sprintf("%d_%s", ts.Unix(), deviceID)
 	var matched string
-	loadErrors := forEachManifest(srcDir, entries, func(m *Manifest, name string) bool {
-		if m.Timestamp == timestamp && m.DeviceID == deviceID {
-			matched = name
-			return true
+	for _, e := range entries {
+		if manifestFilenameMatches(e.Name(), prefix) {
+			matched = e.Name()
+			break
 		}
-		return false
-	})
-	if matched != "" {
-		srcPath := filepath.Join(srcDir, matched)
-		if trash {
-			dstDir := ManifestTrashDir(metaDir, cloudID)
-			if err := os.MkdirAll(dstDir, 0755); err != nil {
-				return fmt.Errorf("create trash dir: %w", err)
-			}
-			return moveOrDeleteOneManifest(srcPath, dstDir, true)
-		}
-		return moveOrDeleteOneManifest(srcPath, "", false)
 	}
-	if len(loadErrors) > 0 {
-		action := "DeleteManifest"
-		if trash {
-			action = "TrashManifest"
-		}
-		slog.Warn("GBF manifest load errors during "+action,
-			"component", "manifest",
-			"cloud_id", cloudID,
-			"errors", loadErrors)
+	if matched == "" {
+		return fmt.Errorf("manifest not found: %s/%s", timestamp, deviceID)
 	}
-	return fmt.Errorf("manifest not found: %s/%s", timestamp, deviceID)
+	return moveManifestToTrashOrDelete(metaDir, cloudID, srcDir, matched, trash)
+}
+
+func moveManifestToTrashOrDelete(metaDir, cloudID, srcDir, name string, trash bool) error {
+	srcPath := filepath.Join(srcDir, name)
+	if trash {
+		dstDir := ManifestTrashDir(metaDir, cloudID)
+		if err := os.MkdirAll(dstDir, 0755); err != nil {
+			return fmt.Errorf("create trash dir: %w", err)
+		}
+		return moveOrDeleteOneManifest(srcPath, dstDir, true)
+	}
+	return moveOrDeleteOneManifest(srcPath, "", false)
+}
+
+// TrashManifestAtTimestamp moves the first manifest whose filename timestamp
+// matches timestamp (RFC3339, second resolution) into the source trash
+// directory without loading manifest contents. It returns true when a
+// manifest was moved and false when none matched (for example because it was
+// already removed or retention already cleaned it up).
+func TrashManifestAtTimestamp(metaDir, cloudID, timestamp string) (bool, error) {
+	ts, err := time.Parse(time.RFC3339, timestamp)
+	if err != nil {
+		return false, fmt.Errorf("parse timestamp %q: %w", timestamp, err)
+	}
+	srcDir := ManifestDir(metaDir, cloudID)
+	entries, err := readManifestFiles(srcDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("readdir: %w", err)
+	}
+	want := ts.Unix()
+	for _, e := range entries {
+		sec, ok := manifestFilenameUnixSec(e.Name())
+		if !ok || sec != want {
+			continue
+		}
+		if err := moveManifestToTrashOrDelete(metaDir, cloudID, srcDir, e.Name(), true); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func CleanTrashManifests(metaDir string, maxAge time.Duration) (int, error) {
